@@ -375,15 +375,19 @@ void TestHeadlessD3D9Pipeline() {
     device->EndScene();
     EXPECT_EQ(br, BypassReason::None);
 
-    // Sample sky (top-right), open flat back wall (middle-right), and concave corner crease (near center-bottom)
+    // Sample sky (top-right), open flat back wall (middle-right), concave corner crease, and bottom edge
     int skyLuma = ReadPixelLuma(device, kW, kH, kW - 20, 10);
     int flatWallLuma = ReadPixelLuma(device, kW, kH, kW - 40, kH / 2);
     int cornerCreaseLuma = ReadPixelLuma(device, kW, kH, kW / 2 - 4, kH / 2 + 22);
-    std::printf("[INFO] Luma (Normal AO): sky=%d, flatWall=%d, cornerCrease=%d\n",
-                skyLuma, flatWallLuma, cornerCreaseLuma);
+    int bottomEdgeLuma = ReadPixelLuma(device, kW, kH, kW - 40, kH - 1);
+    int bottomNearEdgeLuma = ReadPixelLuma(device, kW, kH, kW - 40, kH - 4);
+    std::printf("[INFO] Luma (Normal AO): sky=%d, flatWall=%d, cornerCrease=%d, bottomEdge=%d, bottomNear=%d\n",
+                skyLuma, flatWallLuma, cornerCreaseLuma, bottomEdgeLuma, bottomNearEdgeLuma);
     EXPECT_TRUE(skyLuma >= 253);             // Sky must remain untouched!
     EXPECT_TRUE(flatWallLuma >= 235);        // Open flat wall should stay bright
     EXPECT_TRUE(cornerCreaseLuma < flatWallLuma - 15); // Concave corner must be visibly darker!
+    EXPECT_TRUE(bottomEdgeLuma >= 245);      // Bottom screen edge must NOT have dark artifact line!
+    EXPECT_TRUE(bottomNearEdgeLuma >= 245);  // Near-bottom floor must NOT have dark artifact band!
 
     // 3. Debug View: Depth View must differentiate wall depth (< 150) vs sky (255)
     cfg.debugView = DebugView::DepthView;

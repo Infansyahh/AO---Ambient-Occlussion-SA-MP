@@ -69,27 +69,55 @@ float2 PackDepth16(float normDepth) {
     return float2(hi / 255.0, lo);
 }
 
+float3 ReconstructNormal(float2 uv, float3 centerPos, float2 invTex) {
+    // Clamp neighbor taps inside safe interior so screen borders never spike normals
+    float2 uvL = float2(max(uv.x - invTex.x, invTex.x), uv.y);
+    float2 uvR = float2(min(uv.x + invTex.x, 1.0 - invTex.x), uv.y);
+    float2 uvU = float2(uv.x, max(uv.y - invTex.y, invTex.y));
+    float2 uvD = float2(uv.x, min(uv.y + invTex.y, 1.0 - invTex.y));
+
+    float3 posL = ReconstructViewPos(uvL, LinearizeDepth(tex2D(DepthSampler, uvL).r));
+    float3 posR = ReconstructViewPos(uvR, LinearizeDepth(tex2D(DepthSampler, uvR).r));
+    float3 posU = ReconstructViewPos(uvU, LinearizeDepth(tex2D(DepthSampler, uvU).r));
+    float3 posD = ReconstructViewPos(uvD, LinearizeDepth(tex2D(DepthSampler, uvD).r));
+
+    // Pick smaller depth delta on each axis to avoid edge halos and border spikes
+    float3 dX = (abs(posR.z - centerPos.z) < abs(centerPos.z - posL.z))
+        ? (posR - centerPos)
+        : (centerPos - posL);
+    float3 dY = (abs(posD.z - centerPos.z) < abs(centerPos.z - posU.z))
+        ? (posD - centerPos)
+        : (centerPos - posU);
+
+    // In LH D3D9 view space (+X right, +Y up, +Z into screen),
+    // dX points +X and dY points -Y, so cross(dX, dY) points toward camera (-Z).
+    return normalize(cross(dX, dY) + float3(0.0, 0.0, -1e-6));
+}
+
 float4 main(float2 uv : TEXCOORD0) : COLOR0 {
     float rawZ = tex2D(DepthSampler, uv).r;
     float linearZ = LinearizeDepth(rawZ);
 
     float fadeStart = gFadeTex.x;
     float fadeEnd   = gFadeTex.y;
+    float2 invTex   = gFadeTex.zw;
     float2 packedZ  = PackDepth16(linearZ / max(fadeEnd, 1.0));
 
-    // Skybox / beyond Distance Fade: zero occlusion
-    if (rawZ >= 0.9999 || linearZ >= fadeEnd) {
+    // Skybox, near-plane border garbage, or beyond Distance Fade: zero occlusion
+    if (rawZ <= 0.0001 || rawZ >= 0.9999 || linearZ >= fadeEnd) {
+        return float4(1.0, packedZ.x, packedZ.y, 1.0);
+    }
+
+    // Smoothly fade out within outermost 3 half-res texels (~6 full-res px) to prevent edge lines
+    float2 distToEdge = min(uv, 1.0 - uv);
+    float edgeFade = saturate(min(distToEdge.x / max(invTex.x * 3.0, 1e-5),
+                                  distToEdge.y / max(invTex.y * 3.0, 1e-5)));
+    if (edgeFade <= 0.001) {
         return float4(1.0, packedZ.x, packedZ.y, 1.0);
     }
 
     float3 viewPos = ReconstructViewPos(uv, linearZ);
-
-    // Reconstruct view-space normal via screen-space derivatives
-    // In LH D3D9 view space (+X right, +Y up, +Z into screen),
-    // cross(ddx(viewPos), ddy(viewPos)) points toward camera (-Z).
-    float3 dpdx = ddx(viewPos);
-    float3 dpdy = ddy(viewPos);
-    float3 normal = normalize(cross(dpdx, dpdy) + float3(0.0, 0.0, -1e-6));
+    float3 normal  = ReconstructNormal(uv, viewPos, invTex);
 
     float intensity = gAoParams.x;
     float radius    = gAoParams.y;
@@ -97,15 +125,19 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
     float aspect    = gAoParams.w;
 
     // Interleaved gradient noise for stable per-pixel spiral rotation
-    float2 pixelPos = uv / max(gFadeTex.zw, float2(1e-5, 1e-5));
+    float2 pixelPos = uv / max(invTex, float2(1e-5, 1e-5));
     float randAngle = frac(52.9829189 * frac(dot(pixelPos, float2(0.06711056, 0.00583715)))) * 6.2831853;
 
     // Projected screen-space sampling radius, clamped to preserve texture cache coherence
-    float screenRadius = clamp(radius * gProj.y * 0.5 / max(linearZ, 0.1), gFadeTex.w * 2.0, 0.065);
+    float screenRadius = clamp(radius * gProj.y * 0.5 / max(linearZ, 0.1), invTex.y * 2.0, 0.065);
     float invRadius = 1.0 / max(radius, 0.05);
     float biasNorm  = bias * invRadius;
 
+    float2 safeMin = invTex * 2.0;
+    float2 safeMax = 1.0 - safeMin;
+
     float occlusion = 0.0;
+    float validCount = 0.0;
     const float kTurns = 7.0;
     const float kInvSamples = 1.0 / float(NUM_SAMPLES);
 
@@ -116,25 +148,33 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
         float2 dir  = float2(cos(angle) / max(aspect, 0.5), sin(angle));
         float2 sUv  = uv + dir * (alpha * screenRadius);
 
-        float sRawZ = tex2Dlod(DepthSampler, float4(sUv, 0.0, 0.0)).r;
-        float sLinZ = LinearizeDepth(sRawZ);
-        float3 sPos = ReconstructViewPos(sUv, sLinZ);
+        // Skip off-screen or outer-border samples so CLAMP never creates fake edge occlusion
+        if (sUv.x > safeMin.x && sUv.x < safeMax.x &&
+            sUv.y > safeMin.y && sUv.y < safeMax.y) {
+            float sRawZ = tex2Dlod(DepthSampler, float4(sUv, 0.0, 0.0)).r;
+            if (sRawZ > 0.0001 && sRawZ < 0.9999) {
+                float sLinZ = LinearizeDepth(sRawZ);
+                float3 sPos = ReconstructViewPos(sUv, sLinZ);
 
-        float3 u = (sPos - viewPos) * invRadius;
-        float uu = dot(u, u);
-        float un = dot(u, normal);
+                float3 u = (sPos - viewPos) * invRadius;
+                float uu = dot(u, u);
+                float un = dot(u, normal);
 
-        float falloff = max(1.0 - uu, 0.0);
-        float sampleOcc = falloff * falloff * max((un - biasNorm) / (uu + 0.04), 0.0);
-        occlusion += sampleOcc;
+                float falloff = max(1.0 - uu, 0.0);
+                float sampleOcc = falloff * falloff * max((un - biasNorm) / (uu + 0.04), 0.0);
+                occlusion += sampleOcc;
+                validCount += 1.0;
+            }
+        }
     }
 
-    float ao = saturate(1.0 - (2.4 * intensity * kInvSamples) * occlusion);
+    float normFactor = (validCount > 0.5) ? (1.0 / validCount) : 0.0;
+    float ao = saturate(1.0 - (2.4 * intensity * normFactor) * occlusion);
     ao = max(ao, 0.05);
 
-    // Distance Fade smoothly removes AO toward fadeEnd / scene fog
+    // Distance Fade + Screen-Border Fade
     float distFade = saturate((fadeEnd - linearZ) / max(fadeEnd - fadeStart, 0.001));
-    ao = lerp(1.0, ao, distFade);
+    ao = lerp(1.0, ao, distFade * edgeFade);
 
     return float4(ao, packedZ.x, packedZ.y, 1.0);
 }
