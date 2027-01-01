@@ -2,7 +2,7 @@
 
 `LightAO` adalah plugin `.asi` native 32-bit yang menambahkan efek **Ambient Occlusion** (bayangan kontak di sudut bangunan, kolong kendaraan, dan sekitar karakter) untuk **GTA San Andreas 1.0 US** dan **SA-MP 0.3DL**.
 
-Dirancang ringan seperti Ambient Occlusion milik NVIDIA Profile Inspector, tetapi berjalan lintas GPU (**AMD, Intel, maupun NVIDIA**) — termasuk GPU terintegrasi seperti AMD Radeon R5 — tanpa mengganti `d3d9.dll` dan tanpa menggelapkan HUD, radar, chat, maupun nametag SA-MP.
+Dirancang ringan seperti Ambient Occlusion milik NVIDIA Profile Inspector, tetapi berjalan lintas GPU (**AMD, Intel, maupun NVIDIA**)  termasuk GPU terintegrasi seperti AMD Radeon R5  tanpa mengganti `d3d9.dll` dan tanpa menggelapkan HUD, radar, chat, maupun nametag SA-MP.
 
 ---
 
