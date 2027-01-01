@@ -1,0 +1,8 @@
+build/
+*.o
+*.obj
+*.asi
+*.exe
+*.log
+*.ini
+.scratch/
