@@ -29,15 +29,16 @@ struct RwV2d {
     float y;
 };
 
-// Minimal RenderWare 3.6 RwCamera layout (offsets verified for GTA SA 1.0 US)
+// Verified RenderWare 3.6 RwCamera layout for GTA SA 1.0 US
+// Confirmed from gta_sa.exe: 0x7EE1D0 (+0x80 near), 0x7EE2A0 (+0x84 far), 0x53EAB4 (+0x88 fog)
 struct RwCameraMinimal {
-    uint8_t pad0[0x1C];
-    RwV2d viewWindow;      // +0x1C
-    RwV2d recipViewWindow; // +0x24
-    RwV2d viewOffset;      // +0x2C
-    float nearPlane;       // +0x34
-    float farPlane;        // +0x38
-    float fogPlane;        // +0x3C
+    uint8_t pad0[0x68];
+    RwV2d viewWindow;      // +0x68
+    RwV2d recipViewWindow; // +0x70
+    RwV2d viewOffset;      // +0x78
+    float nearPlane;       // +0x80
+    float farPlane;        // +0x84
+    float fogPlane;        // +0x88
 };
 
 using RenderSceneFn         = void (__cdecl*)();
@@ -48,6 +49,8 @@ struct HookState {
     bool hooksInstalled = false;
     bool vtableHooked = false;
     bool needInitialZClear = false;
+    bool inSetDepthHook = false;
+    bool inResetHook = false;
 
     std::string iniPath;
     std::string logPath;
@@ -167,36 +170,50 @@ void BindReadableDepthIfReady(IDirect3DDevice9* device) {
 }
 
 HRESULT WINAPI HookedSetDepthStencilSurface(IDirect3DDevice9* device, IDirect3DSurface9* pNewZStencil) {
+    if (gState.inSetDepthHook || !gState.origSetDepthStencil) {
+        return D3D_OK;
+    }
+
+    gState.inSetDepthHook = true;
+    IDirect3DSurface9* targetSurf = pNewZStencil;
+
     if (device == gState.hookedDevice && gState.pipeline.IsDepthReady() && pNewZStencil != nullptr) {
         IDirect3DSurface9* readableDS = gState.pipeline.GetReadableDepthSurface();
-        if (pNewZStencil == readableDS) {
-            return gState.origSetDepthStencil(device, readableDS);
-        }
-        if (pNewZStencil == gState.origDepthSurface) {
-            return gState.origSetDepthStencil(device, readableDS);
-        }
-
-        // Check if this surface matches main backbuffer dimensions (main Z-buffer)
-        D3DSURFACE_DESC desc{};
-        const auto* pp = reinterpret_cast<const D3DPRESENT_PARAMETERS*>(kAddrRwD3D9PresentParams);
-        if (SUCCEEDED(pNewZStencil->GetDesc(&desc)) &&
-            desc.Width == pp->BackBufferWidth &&
-            desc.Height == pp->BackBufferHeight &&
-            desc.MultiSampleType == D3DMULTISAMPLE_NONE) {
-            ReleaseOrigDepthRef();
-            gState.origDepthSurface = pNewZStencil;
-            gState.origDepthSurface->AddRef();
-            return gState.origSetDepthStencil(device, readableDS);
+        if (pNewZStencil == readableDS || pNewZStencil == gState.origDepthSurface) {
+            targetSurf = readableDS;
+        } else {
+            // Check if this surface matches main backbuffer dimensions (main Z-buffer)
+            D3DSURFACE_DESC desc{};
+            const auto* pp = reinterpret_cast<const D3DPRESENT_PARAMETERS*>(kAddrRwD3D9PresentParams);
+            if (SUCCEEDED(pNewZStencil->GetDesc(&desc)) &&
+                desc.Width == pp->BackBufferWidth &&
+                desc.Height == pp->BackBufferHeight &&
+                desc.MultiSampleType == D3DMULTISAMPLE_NONE) {
+                ReleaseOrigDepthRef();
+                gState.origDepthSurface = pNewZStencil;
+                gState.origDepthSurface->AddRef();
+                targetSurf = readableDS;
+            }
         }
     }
-    return gState.origSetDepthStencil(device, pNewZStencil);
+
+    HRESULT hr = gState.origSetDepthStencil(device, targetSurf);
+    gState.inSetDepthHook = false;
+    return hr;
 }
 
 HRESULT WINAPI HookedReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pPresentationParameters) {
+    if (gState.inResetHook || !gState.origReset) {
+        return D3D_OK;
+    }
+
+    gState.inResetHook = true;
     if (device == gState.hookedDevice) {
         Logger::Instance().Info("D3D9 Reset intercepted; releasing LightAO GPU resources");
         if (gState.origSetDepthStencil) {
+            gState.inSetDepthHook = true;
             gState.origSetDepthStencil(device, gState.origDepthSurface);
+            gState.inSetDepthHook = false;
         }
         ReleaseOrigDepthRef();
         gState.pipeline.OnLostDevice();
@@ -215,6 +232,7 @@ HRESULT WINAPI HookedReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pPre
         BindReadableDepthIfReady(device);
     }
 
+    gState.inResetHook = false;
     return hr;
 }
 
@@ -234,26 +252,59 @@ void EnsureDeviceInitialized() {
     }
 
     void** vtable = *reinterpret_cast<void***>(device);
-    void* origReset = nullptr;
-    void* origSetDS = nullptr;
-
-    if (!PatchVtableEntry(vtable, kVtableIdxReset, reinterpret_cast<void*>(&HookedReset), origReset)) {
-        Logger::Instance().Error("Failed to hook IDirect3DDevice9::Reset");
+    if (!vtable) {
         return;
     }
-    if (!PatchVtableEntry(vtable, kVtableIdxSetDepthStencil,
-                          reinterpret_cast<void*>(&HookedSetDepthStencilSurface), origSetDS)) {
-        Logger::Instance().Error("Failed to hook IDirect3DDevice9::SetDepthStencilSurface");
-        void* dummy = nullptr;
-        PatchVtableEntry(vtable, kVtableIdxReset, origReset, dummy);
-        return;
+
+    Logger::Instance().Info("Initializing on D3D9 device=0x%p, vtable=0x%p (prevDevice=0x%p, prevVtable=0x%p)",
+                            static_cast<void*>(device), static_cast<void*>(vtable),
+                            static_cast<void*>(gState.hookedDevice), static_cast<void*>(gState.hookedVtable));
+
+    // Release old device's cached depth surface before switching devices
+    ReleaseOrigDepthRef();
+
+    // Only patch vtable if this vtable is not already patched by us (prevents self-recursion!)
+    const bool alreadyPatchedThisVtable =
+        (gState.vtableHooked && gState.hookedVtable == vtable) ||
+        (vtable[kVtableIdxReset] == reinterpret_cast<void*>(&HookedReset)) ||
+        (vtable[kVtableIdxSetDepthStencil] == reinterpret_cast<void*>(&HookedSetDepthStencilSurface));
+
+    if (!alreadyPatchedThisVtable) {
+        // Restore previous distinct vtable if SA-MP wrapped RwD3D9Device with a proxy
+        if (gState.vtableHooked && gState.hookedVtable && gState.hookedVtable != vtable) {
+            void* dummy = nullptr;
+            if (gState.origReset) {
+                PatchVtableEntry(gState.hookedVtable, kVtableIdxReset,
+                                 reinterpret_cast<void*>(gState.origReset), dummy);
+            }
+            if (gState.origSetDepthStencil) {
+                PatchVtableEntry(gState.hookedVtable, kVtableIdxSetDepthStencil,
+                                 reinterpret_cast<void*>(gState.origSetDepthStencil), dummy);
+            }
+        }
+
+        void* origReset = nullptr;
+        void* origSetDS = nullptr;
+
+        if (!PatchVtableEntry(vtable, kVtableIdxReset, reinterpret_cast<void*>(&HookedReset), origReset)) {
+            Logger::Instance().Error("Failed to hook IDirect3DDevice9::Reset");
+            return;
+        }
+        if (!PatchVtableEntry(vtable, kVtableIdxSetDepthStencil,
+                              reinterpret_cast<void*>(&HookedSetDepthStencilSurface), origSetDS)) {
+            Logger::Instance().Error("Failed to hook IDirect3DDevice9::SetDepthStencilSurface");
+            void* dummy = nullptr;
+            PatchVtableEntry(vtable, kVtableIdxReset, origReset, dummy);
+            return;
+        }
+
+        gState.hookedVtable = vtable;
+        gState.origReset = reinterpret_cast<ResetFn>(origReset);
+        gState.origSetDepthStencil = reinterpret_cast<SetDepthStencilFn>(origSetDS);
+        gState.vtableHooked = true;
     }
 
     gState.hookedDevice = device;
-    gState.hookedVtable = vtable;
-    gState.origReset = reinterpret_cast<ResetFn>(origReset);
-    gState.origSetDepthStencil = reinterpret_cast<SetDepthStencilFn>(origSetDS);
-    gState.vtableHooked = true;
 
     gState.pipeline.Initialize(
         device,
